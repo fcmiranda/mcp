@@ -2,7 +2,7 @@ import json
 from typing import Optional, Literal, List
 from mcp.types import CallToolResult, Tool, TextContent
 from mcp_client import MCPClient
-from anthropic.types import Message, ToolResultBlockParam
+from google.genai import types
 
 
 class ToolManager:
@@ -37,31 +37,32 @@ class ToolManager:
     @classmethod
     def _build_tool_result_part(
         cls,
-        tool_use_id: str,
-        text: str,
+        tool_name: str,
+        result: str,
         status: Literal["success"] | Literal["error"],
-    ) -> ToolResultBlockParam:
-        """Builds a tool result part dictionary."""
+    ) -> dict:
+        """Builds a tool result part for Gemini format."""
         return {
-            "tool_use_id": tool_use_id,
-            "type": "tool_result",
-            "content": text,
-            "is_error": status == "error",
+            "function_response": {
+                "name": tool_name,
+                "response": {
+                    "result": result,
+                    "is_error": status == "error"
+                }
+            }
         }
 
     @classmethod
     async def execute_tool_requests(
-        cls, clients: dict[str, MCPClient], message: Message
-    ) -> List[ToolResultBlockParam]:
+        cls, clients: dict[str, MCPClient], message: types.GenerateContentResponse, gemini_service
+    ) -> List[dict]:
         """Executes a list of tool requests against the provided clients."""
-        tool_requests = [
-            block for block in message.content if block.type == "tool_use"
-        ]
-        tool_result_blocks: list[ToolResultBlockParam] = []
-        for tool_request in tool_requests:
-            tool_use_id = tool_request.id
-            tool_name = tool_request.name
-            tool_input = tool_request.input
+        tool_calls = gemini_service.get_tool_calls(message)
+        tool_result_blocks: list[dict] = []
+        
+        for tool_call in tool_calls:
+            tool_name = tool_call["name"]
+            tool_input = tool_call["args"]
 
             client = await cls._find_client_with_tool(
                 list(clients.values()), tool_name
@@ -69,11 +70,12 @@ class ToolManager:
 
             if not client:
                 tool_result_part = cls._build_tool_result_part(
-                    tool_use_id, "Could not find that tool", "error"
+                    tool_name, "Could not find that tool", "error"
                 )
                 tool_result_blocks.append(tool_result_part)
                 continue
 
+            tool_output = None
             try:
                 tool_output: CallToolResult | None = await client.call_tool(
                     tool_name, tool_input
@@ -86,7 +88,7 @@ class ToolManager:
                 ]
                 content_json = json.dumps(content_list)
                 tool_result_part = cls._build_tool_result_part(
-                    tool_use_id,
+                    tool_name,
                     content_json,
                     "error"
                     if tool_output and tool_output.isError
@@ -96,11 +98,9 @@ class ToolManager:
                 error_message = f"Error executing tool '{tool_name}': {e}"
                 print(error_message)
                 tool_result_part = cls._build_tool_result_part(
-                    tool_use_id,
+                    tool_name,
                     json.dumps({"error": error_message}),
-                    "error"
-                    if tool_output and tool_output.isError
-                    else "success",
+                    "error",
                 )
 
             tool_result_blocks.append(tool_result_part)
